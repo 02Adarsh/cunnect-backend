@@ -1,6 +1,6 @@
 {
-  "version": 94,
+  "version": 95,
   "apk_url": "",
   "url": "",
-  "notes": "v95 — UMS captcha shows on top of your data (screen never goes blank, dialog closes instantly after entering the code); broadcast popup redesigned (9:16, red title, white message, tap anywhere to close); admin Revenue by Source shows every vendor type automatically; clearer print-file errors"
+  "notes": "v96 — print PDF fix (Cloudinary search + full diagnostics), broadcast popup Material fix (yellow line gone), UMS captcha on top of data"
 }

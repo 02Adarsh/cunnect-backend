@@ -3716,20 +3716,67 @@ def print_order_file(request, order_id):
                          or _doc_content_type(name))
                 return _serve(r.content, ctype)
 
+    # ---- 3.5) ⭐ v96: Cloudinary SEARCH — find the asset ANYWHERE in the
+    # account by its filename and serve it, whatever the public_id path
+    # ended up being. This is the safety net that ends the guessing.
+    try:
+        from cloudinary import Search
+        for expr in (f'filename="{base}"',
+                     f'public_id="{name}"',
+                     f'public_id=*{base}'):
+            try:
+                sres = (Search().expression(expr)
+                        .max_results(15).execute())
+            except Exception as exc:
+                attempts.append({"where": "search", "expr": expr,
+                                 "error": str(exc)})
+                continue
+            assets = sres.get("resources") or []
+            attempts.append({"where": "search", "expr": expr,
+                             "found": len(assets)})
+            for asset in assets:
+                su = asset.get("secure_url") or ""
+                if not su:
+                    continue
+                try:
+                    fr = _fetch(su)
+                except Exception as exc:
+                    attempts.append({"where": "search-fetch",
+                                     "error": str(exc)})
+                    continue
+                attempts.append({"where": "search-fetch",
+                                 "status": fr.status_code,
+                                 "public_id": asset.get("public_id")})
+                if fr.status_code == 200 and fr.content:
+                    return _serve(fr.content, _doc_content_type(name))
+    except Exception as exc:
+        attempts.append({"where": "search", "error": str(exc)})
+
     if debug:
         return JsonResponse({"ok": False, "document": name,
                              "public_ids_tried": pids,
                              "attempts": attempts}, status=404)
-    # ⭐ v95b: carry the attempts digest IN the error — the app shows this
-    # text, so one screenshot from the vendor tells us exactly which
-    # storage candidate answered what.
+    # ⭐ v96: full diagnosis IN the error — storage class, file name, the
+    # exact URL tried, then every attempt. One screenshot = final answer.
+    try:
+        from django.core.files.storage import default_storage as _ds
+        stor = type(_ds).__name__
+    except Exception:
+        stor = "?"
+    ds_url = ""
+    try:
+        _u = default_storage.url(name)
+        ds_url = _u if isinstance(_u, str) and _u.startswith("http") else ""
+    except Exception:
+        pass
     digest = "; ".join(
         f"{a.get('where')}="
-        f"{a.get('status') if a.get('status') is not None else 'err'}"
-        for a in attempts)[-400:]
+        f"{a.get('status') if a.get('status') is not None else a.get('found') if 'found' in a else 'err'}"
+        for a in attempts)[-260:]
     return fail(
-        "The file could not be fetched from storage "
-        f"({digest}). Please screenshot this message.", status=404)
+        f"[file={base}][storage={stor}]"
+        f"{'[url=' + ds_url.split('?')[0][-90:] + ']' if ds_url else ''}"
+        f"({digest}) — please screenshot this message.", status=404)
 
 PRINT_ACTIONS = {
     "accept": ("pending", "accepted"),
