@@ -3591,7 +3591,10 @@ def print_order_file(request, order_id):
         return fail("Accept the order first to download the file.",
                     status=403)
     if not order.document:
-        return fail("No file attached to this order.", status=404)
+        return fail(
+            "No file attached — print files auto-delete 48 hours after "
+            "the order. Ask the student to place a new order if needed.",
+            status=404)
 
     name = order.document.name or ""
     base = name.split("/")[-1] or "document"
@@ -5241,13 +5244,31 @@ def ums_verify_captcha(request):
         state["scraper"] = scraper
         state["cookies"] = cookies
         state.pop("pending_captcha", None)
+        # ⭐ v95: mark a scrape as running so a racing /dashboard call
+        # does not fire a second portal hit at the same time.
+        state["scraping_at"] = time.time()
         _UMS_STATE[uid] = state
     _ums_ensure_keepalive()
-    dashboard = _scrape_ums_dashboard(scraper, cookies, state=state)
-    with _UMS_LOCK:
-        state["dashboard"] = dashboard
-        state["dashboard_at"] = time.time()
-    return ok({"uid": uid, **dashboard})
+
+    # ⭐ v95: reply INSTANTLY — the login itself already succeeded, so the
+    # dialog closes immediately and the LAST dashboard stays on screen
+    # (no blank wait). The fresh scrape runs in the background and the
+    # app's periodic /ping picks the new numbers up seconds later.
+    cached = state.get("dashboard") or {}
+
+    def _bg():
+        try:
+            dash = _scrape_ums_dashboard(scraper, cookies, state=state)
+            if isinstance(dash, dict):
+                with _UMS_LOCK:
+                    state["dashboard"] = dash
+                    state["dashboard_at"] = time.time()
+                _ums_attendance_notify(uid, dash)
+        except Exception as exc:
+            print(f"[UMS-VERIFY-BG] {uid}: {exc}")
+
+    threading.Thread(target=_bg, daemon=True).start()
+    return ok({"uid": uid, **cached})
 
 
 def ums_course_pdf(request, index):
@@ -6599,11 +6620,36 @@ def admin_stats(request, user):
     def day_filter(qs):
         return qs.filter(created_at__date=today)
 
-    rev_today = {
-        "food": _sum(day_filter(food_done), "total_amount"),
-        "print": _sum(day_filter(print_done), "final_amount"),
-        "hostel": _sum(day_filter(hostel_done), "total"),
-    }
+    # ⭐ v95: DYNAMIC sources. Food-style order revenue is grouped by the
+    # VENDOR's type — so a vendor type created tomorrow (stationery,
+    # salon, ...) shows up on the admin home automatically the moment
+    # its first order is placed. printout maps onto "print"; hostel and
+    # rides keep their own models.
+    def _src_label(vtype):
+        t = str(vtype or "food").strip().lower()
+        if t in ("printout", "print"):
+            return "print"
+        return t or "food"
+
+    rev_today = {}
+    for row in (food_done.filter(created_at__date=today)
+                .values("vendor__vendor_type")
+                .annotate(s=Sum("total_amount"))):
+        k = _src_label(row["vendor__vendor_type"])
+        rev_today[k] = rev_today.get(k, 0.0) + float(row["s"] or 0)
+    rev_today["print"] = (rev_today.get("print", 0.0)
+                          + _sum(day_filter(print_done), "final_amount"))
+    rev_today["hostel"] = (rev_today.get("hostel", 0.0)
+                           + _sum(day_filter(hostel_done), "total"))
+    try:
+        from ride.models import Ride as _Ride
+        ride_today = _sum(
+            _Ride.objects.filter(status="completed",
+                                 created_at__date=today), "total")
+        if ride_today > 0:
+            rev_today["ride"] = rev_today.get("ride", 0.0) + ride_today
+    except Exception:
+        pass
     txn_today = (day_filter(food_done).count()
                  + day_filter(print_done).count()
                  + day_filter(hostel_done).count())
@@ -6616,24 +6662,46 @@ def admin_stats(request, user):
               DailyVisit.objects.filter(date__gte=start)
               .values("date").annotate(c=Count("id"))}
 
-    def series_by_day(qs, field):
-        return {r["d"]: float(r["s"] or 0) for r in
-                qs.filter(created_at__date__gte=start)
-                .extra(select={"d": "date(created_at)"})
-                .values("d").annotate(s=Sum(field))}
-
-    rev_food = series_by_day(food_done, "total_amount")
-    rev_print = series_by_day(print_done, "final_amount")
-    rev_hostel = series_by_day(hostel_done, "total")
-
     def norm_key(k):
         return k.isoformat() if hasattr(k, "isoformat") else str(k)
 
-    rev_food = {norm_key(k): v for k, v in rev_food.items()}
-    rev_print = {norm_key(k): v for k, v in rev_print.items()}
-    rev_hostel = {norm_key(k): v for k, v in rev_hostel.items()}
     imps = {norm_key(k): v for k, v in imps.items()}
     visits = {norm_key(k): v for k, v in visits.items()}
+
+    # ⭐ v95: per-SOURCE day series (dynamic, same grouping as today).
+    rev_series = {}  # source -> {date: amount}
+    for row in (food_done.filter(created_at__date__gte=start)
+                .extra(select={"d": "date(created_at)"})
+                .values("d", "vendor__vendor_type")
+                .annotate(s=Sum("total_amount"))):
+        k = _src_label(row["vendor__vendor_type"])
+        rev_series.setdefault(k, {})[norm_key(row["d"])] = \
+            float(row["s"] or 0)
+    for label, qs, field in (
+            ("print", print_done, "final_amount"),
+            ("hostel", hostel_done, "total")):
+        base = rev_series.setdefault(label, {})
+        for r in (qs.filter(created_at__date__gte=start)
+                  .extra(select={"d": "date(created_at)"})
+                  .values("d").annotate(s=Sum(field))):
+            key = norm_key(r["d"])
+            base[key] = base.get(key, 0.0) + float(r["s"] or 0)
+    try:
+        from ride.models import Ride as _Ride
+        base = rev_series.setdefault("ride", {})
+        for r in (_Ride.objects.filter(status="completed",
+                                       created_at__date__gte=start)
+                  .extra(select={"d": "date(created_at)"})
+                  .values("d").annotate(s=Sum("total"))):
+            key = norm_key(r["d"])
+            base[key] = base.get(key, 0.0) + float(r["s"] or 0)
+    except Exception:
+        pass
+
+    # every source that exists anywhere (keep the classic three too, so
+    # older app builds keep finding their keys)
+    src_keys = sorted(set(rev_series.keys()) | set(rev_today.keys())
+                      | {"food", "print", "hostel"})
 
     # bucket the days into daily / weekly / monthly points
     points = []
@@ -6647,9 +6715,8 @@ def admin_stats(request, user):
                 "label": label,
                 "impressions": int(imps.get(key, 0)),
                 "traffic": int(visits.get(key, 0)),
-                "food": rev_food.get(key, 0.0),
-                "print": rev_print.get(key, 0.0),
-                "hostel": rev_hostel.get(key, 0.0),
+                **{sk: rev_series.get(sk, {}).get(key, 0.0)
+                   for sk in src_keys},
             })
         else:
             if bucket == "weekly":
@@ -6658,20 +6725,23 @@ def admin_stats(request, user):
                 blabel = day.strftime("%b %y")
             if acc is None or acc["label"] != blabel:
                 acc = {"label": blabel, "impressions": 0, "traffic": 0,
-                       "food": 0.0, "print": 0.0, "hostel": 0.0}
+                       **{sk: 0.0 for sk in src_keys}}
                 points.append(acc)
             acc["impressions"] += int(imps.get(key, 0))
             acc["traffic"] += int(visits.get(key, 0))
-            acc["food"] += rev_food.get(key, 0.0)
-            acc["print"] += rev_print.get(key, 0.0)
-            acc["hostel"] += rev_hostel.get(key, 0.0)
+            for sk in src_keys:
+                acc[sk] += rev_series.get(sk, {}).get(key, 0.0)
         day += timedelta(days=1)
 
     for p in points:
-        p["revenue"] = round(p["food"] + p["print"] + p["hostel"], 2)
-        p["food"] = round(p["food"], 2)
-        p["print"] = round(p["print"], 2)
-        p["hostel"] = round(p["hostel"], 2)
+        p["revenue"] = round(sum(float(p.get(sk, 0)) for sk in src_keys), 2)
+        for sk in src_keys:
+            p[sk] = round(float(p.get(sk, 0)), 2)
+
+    # tidy today's map (drop empty sources so the card stays clean)
+    rev_today = {k: round(v, 2) for k, v in rev_today.items() if v > 0}
+    if not rev_today:
+        rev_today = {"food": 0.0, "print": 0.0, "hostel": 0.0}
 
     return ok({
         "period": bucket,
@@ -6680,16 +6750,14 @@ def admin_stats(request, user):
         "traffic_today": visits_today,
         "transactions_today": txn_today,
         "revenue_today": round(sum(rev_today.values()), 2),
-        "revenue_today_by_source": {
-            k: round(v, 2) for k, v in rev_today.items()},
+        "revenue_today_by_source": rev_today,
         "points": points[-60:],
         "totals": {
             "impressions": sum(p["impressions"] for p in points),
             "traffic": sum(p["traffic"] for p in points),
             "revenue": round(sum(p["revenue"] for p in points), 2),
-            "food": round(sum(p["food"] for p in points), 2),
-            "print": round(sum(p["print"] for p in points), 2),
-            "hostel": round(sum(p["hostel"] for p in points), 2),
+            **{sk: round(sum(float(p.get(sk, 0)) for p in points), 2)
+               for sk in src_keys},
         },
     })
 

@@ -1,6 +1,6 @@
 {
-  "version": 93,
+  "version": 94,
   "apk_url": "",
   "url": "",
-  "notes": "v94 — broadcast notification opens as popup with full message + OK; print PDFs open on vendor side + in-app download to Downloads; print documents auto-delete after 48 hours"
+  "notes": "v95 — UMS captcha shows on top of your data (screen never goes blank, dialog closes instantly after entering the code); broadcast popup redesigned (9:16, red title, white message, tap anywhere to close); admin Revenue by Source shows every vendor type automatically; clearer print-file errors"
 }
