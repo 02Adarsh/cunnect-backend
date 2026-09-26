@@ -3634,10 +3634,29 @@ def print_order_file(request, order_id):
 
     # ---- 2) Cloudinary: ask the Admin API where the asset really is -----
     pids = []
-    for pid in (name, f"cunnect/{name}"):
+    for pid in (name, f"cunnect/{name}",
+                name.removeprefix("media/").removeprefix("cunnect/"),
+                f"media/{name.lstrip('/')}", f"cunnect/{name.lstrip('/')}"):
         pid = pid.lstrip("/")
         if pid and pid not in pids:
             pids.append(pid)
+
+    # ---- 2.5) ⭐ v95b: the CONFIGURED storage backend's OWN url — it
+    # knows the correct Cloudinary prefix (django-cloudinary-storage
+    # stores raw files with a "media/" prefix from MEDIA_URL), so this
+    # is the authoritative delivery URL. Skipped for local-disk storage
+    # (its url() is a relative /media/ path, handled by branch 1).
+    try:
+        from django.core.files.storage import default_storage
+        ds_url = default_storage.url(name)
+        if ds_url and ds_url.startswith("http"):
+            r = _fetch(ds_url)
+            attempts.append({"where": "default-storage",
+                             "status": r.status_code, "url": ds_url})
+            if r.status_code == 200 and r.content:
+                return _serve(r.content, _doc_content_type(name))
+    except Exception as exc:
+        attempts.append({"where": "default-storage", "error": str(exc)})
 
     key = os.environ.get("CLOUDINARY_API_KEY", "")
     secret = os.environ.get("CLOUDINARY_API_SECRET", "")
@@ -3701,8 +3720,16 @@ def print_order_file(request, order_id):
         return JsonResponse({"ok": False, "document": name,
                              "public_ids_tried": pids,
                              "attempts": attempts}, status=404)
-    return fail("The file could not be fetched from storage. "
-                "Open this URL with ?debug=1 to see why.", status=404)
+    # ⭐ v95b: carry the attempts digest IN the error — the app shows this
+    # text, so one screenshot from the vendor tells us exactly which
+    # storage candidate answered what.
+    digest = "; ".join(
+        f"{a.get('where')}="
+        f"{a.get('status') if a.get('status') is not None else 'err'}"
+        for a in attempts)[-400:]
+    return fail(
+        "The file could not be fetched from storage "
+        f"({digest}). Please screenshot this message.", status=404)
 
 PRINT_ACTIONS = {
     "accept": ("pending", "accepted"),
