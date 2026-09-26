@@ -3414,6 +3414,26 @@ def print_place_order(request, user):
     upload_error = check_upload(document, kind="doc", max_mb=25)
     if upload_error:
         return fail(upload_error)
+    # ⭐ v96b: Cloudinary's CDN answers 401 for non-ASCII public_ids, so
+    # a student uploading "रयत_कर...pdf" (Hindi filename) produced a file
+    # the vendor could never open. Every document now gets an ASCII-safe
+    # name with a random tail (mirrors Django's unique-name behaviour).
+    try:
+        import os as _os
+        import re as _re
+        import unicodedata as _ud
+        from django.utils.crypto import get_random_string
+        _stem, _ext = _os.path.splitext(str(document.name or "doc.pdf"))
+        _ext = (_ext.lower() if _ext.lower() in
+                (".pdf", ".png", ".jpg", ".jpeg", ".webp", ".doc",
+                 ".docx", ".ppt", ".pptx", ".txt") else ".pdf")
+        _stem = _ud.normalize("NFKD", _stem).encode("ascii", "ignore").decode()
+        _stem = (_re.sub(r"[^A-Za-z0-9._-]+", "_", _stem).strip("_")
+                 or "document")
+        document.name = (f"print_orders/{timezone.now():%Y/%m}/"
+                         f"{_stem[:80]}_{get_random_string(5).lower()}{_ext}")
+    except Exception:
+        pass
     try:
         vendor_id = int(request.POST.get("vendor_id", 0))
     except ValueError:
