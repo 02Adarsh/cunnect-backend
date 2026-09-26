@@ -2184,7 +2184,14 @@ def _push_tokens(tokens, title, message, high=False, _direct=False,
                     # matching POPUP the moment the push lands.
                     data=dict(
                         {"kind": "vendor" if high else "user",
-                         "route": str(route or "")},
+                         "route": str(route or ""),
+                         # ⭐ v94: title/body ALSO travel in the DATA
+                         # payload — the app's broadcast dialog reads them
+                         # from here (the notification payload alone never
+                         # reaches the rememberBroadcast handler, so the
+                         # popup used to open with an empty message).
+                         "title": str(title or ""),
+                         "body": str(message or "")},
                         **{str(k): str(v) for k, v in (data or {}).items()
                            if v is not None}),
                     android=messaging.AndroidConfig(
@@ -3604,15 +3611,19 @@ def print_order_file(request, order_id):
 
     cloud = os.environ.get("CLOUDINARY_CLOUD_NAME", "").strip()
 
-    # ---- 1) local disk (development, or a file stored on this box) -------
-    if not cloud:
-        from django.conf import settings
-        path = os.path.join(str(settings.MEDIA_ROOT), name)
-        try:
-            with open(path, "rb") as fh:
-                return _serve(fh.read(), _doc_content_type(name))
-        except Exception as exc:
-            attempts.append({"where": "local", "path": path, "error": str(exc)})
+    # ---- 1) local disk — ⭐ v94: ALWAYS checked first. Files uploaded
+    # before Cloudinary was switched on (and the repo snapshot's print
+    # PDFs) exist ONLY here; Cloudinary-hosted files fall through to the
+    # branches below. (Previously this branch was skipped whenever
+    # CLOUDINARY_CLOUD_NAME was set — those local-only files 404'd.)
+    from django.conf import settings
+    path = os.path.join(str(settings.MEDIA_ROOT), name)
+    try:
+        with open(path, "rb") as fh:
+            return _serve(fh.read(), _doc_content_type(name))
+    except Exception as exc:
+        attempts.append({"where": "local", "path": path, "error": str(exc)})
+        if not cloud:
             if debug:
                 return JsonResponse({"ok": False, "document": name,
                                      "attempts": attempts}, status=404)

@@ -2,5 +2,5 @@
   "version": 93,
   "apk_url": "",
   "url": "",
-  "notes": "v93 — update popup: title 'Update available' with live % download inside the popup; My Orders ALL tab: one merged list newest-first (no section chips)"
+  "notes": "v94 — broadcast notification opens as popup with full message + OK; print PDFs open on vendor side + in-app download to Downloads; print documents auto-delete after 48 hours"
 }
