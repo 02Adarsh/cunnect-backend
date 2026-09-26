@@ -1,66 +1,125 @@
-"""⭐ v96b: one-time repair for print documents with non-ASCII names.
+"""⭐ v96c: reconcile print documents with what ACTUALLY exists on
+Cloudinary, then rename every problematic asset (non-ASCII names, names
+with spaces/brackets/special chars — Cloudinary's CDN answers 401 for
+those) to clean ASCII public_ids. The DB rows are updated to match and
+every result is verified with a live HTTP 200 check.
 
-Cloudinary's CDN answers 401 for non-ASCII public_ids — orders uploaded
-with Hindi/Unicode filenames can never be opened by the vendor. This
-command renames each such asset on Cloudinary (Admin API) and updates
-the DB row to match. ASCII-named orders are left untouched.
-
-Run once on the VPS:
+Run on the VPS:
     /opt/venv/bin/python /opt/cunnect/manage.py fix_print_filenames
 """
 import os
 import re
 import unicodedata
 
-import cloudinary
+import requests
+from cloudinary import Search, uploader
 from django.core.management.base import BaseCommand
 from django.utils.crypto import get_random_string
 
 from myapp.models import PrintOrder
 
+CLOUD = os.environ.get("CLOUDINARY_CLOUD_NAME", "")
+
+
+def _head(url):
+    try:
+        return requests.head(url, timeout=15).status_code
+    except Exception as exc:
+        return f"ERR"
+
+
+def _ascii_pid(pid, order_id):
+    folder, base = pid.rsplit("/", 1)
+    stem, ext = os.path.splitext(base)
+    stem = (unicodedata.normalize("NFKD", stem)
+            .encode("ascii", "ignore").decode())
+    stem = (re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("_")
+            or f"print{order_id}")
+    return (f"{folder}/{stem[:60]}_{get_random_string(4).lower()}"
+            f"{ext or '.pdf'}")
+
 
 class Command(BaseCommand):
-    help = "Rename non-ASCII print documents on Cloudinary (+ DB rows)."
+    help = ("Find every print asset on Cloudinary, rename broken-name "
+            "ones to clean ASCII and sync the DB rows.")
 
     def add_arguments(self, parser):
-        parser.add_argument("--dry-run", action="store_true",
-                            help="Only show what would be renamed.")
+        parser.add_argument("--dry-run", action="store_true")
 
     def handle(self, *args, **options):
         dry = bool(options.get("dry_run"))
-        fixed = skipped = 0
-        for order in PrintOrder.objects.exclude(document="").iterator():
-            name = order.document.name
-            if name.isascii():
+        if not CLOUD:
+            self.stderr.write("CLOUDINARY_CLOUD_NAME not set")
+            return
+
+        # ---- A) inventory: every asset under the print folder --------
+        inv = {}
+        for rt in ("raw", "image"):
+            try:
+                res = (Search()
+                       .expression(f'folder="cunnect/print_orders" '
+                                   f'AND resource_type={rt}')
+                       .max_results(100).execute())
+            except Exception as exc:
+                self.stderr.write(f"search {rt} ERR: {exc}")
                 continue
-            folder = "/".join(name.split("/")[:-1])
-            stem, ext = os.path.splitext(name.split("/")[-1])
-            stem = (unicodedata.normalize("NFKD", stem)
-                    .encode("ascii", "ignore").decode())
-            stem = (re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("_")
-                    or f"print_order_{order.id}")
-            new_pid = (f"{folder}/{stem[:70]}_"
-                       f"{get_random_string(5).lower()}{ext or '.pdf'}")
+            for a in res.get("resources") or []:
+                inv[a["public_id"]] = rt
+        self.stdout.write(f"== {len(inv)} print assets on Cloudinary ==")
+        for pid in sorted(inv):
+            rt = inv[pid]
+            code = _head(f"https://res.cloudinary.com/{CLOUD}/{rt}"
+                         f"/upload/{pid}")
+            self.stdout.write(f"  [{code}] {rt}: {pid}")
+
+        # ---- B) reconcile every order --------------------------------
+        ok = fixed = missing = 0
+        for o in (PrintOrder.objects.exclude(document="")
+                  .order_by("id").iterator()):
+            name = o.document.name
+            rt = inv.get(name)
+            how = "exact"
+            if not rt:
+                stem = name.split("/")[-1].rsplit(".", 1)[0]
+                for pid, prt in inv.items():
+                    if (pid.split("/")[-1].rsplit(".", 1)[0][:25]
+                            == stem[:25]):
+                        rt, name, how = prt, pid, "matched"
+                        break
+            if not rt:
+                self.stdout.write(
+                    f"order {o.id}: ASSET NOT FOUND for {name!r} — "
+                    f"the upload never reached Cloudinary")
+                missing += 1
+                continue
+            url = f"https://res.cloudinary.com/{CLOUD}/{rt}/upload/{name}"
+            if _head(url) == 200 and name == name.encode(
+                    "ascii", "ignore").decode() and name == o.document.name:
+                self.stdout.write(f"order {o.id}: OK ({how}) 200")
+                ok += 1
+                continue
+            new = _ascii_pid(name, o.id)
             if dry:
-                self.stdout.write(f"[fix-print] id={order.id} DRY: "
-                                  f"{name!r} -> {new_pid}")
+                self.stdout.write(f"order {o.id}: DRY {name!r} -> {new}")
                 continue
             try:
-                res = cloudinary.uploader.rename(
-                    name, new_pid, resource_type="raw", invalidate=True)
+                uploader.rename(name, new, resource_type=rt,
+                                invalidate=True)
             except Exception as exc:
-                self.stderr.write(f"[fix-print] id={order.id} "
-                                  f"rename failed: {exc}")
-                skipped += 1
+                self.stdout.write(f"order {o.id}: rename failed: {exc}")
                 continue
-            if res and (res.get("public_id") or res.get("result") == "ok"):
-                order.document = new_pid
-                order.save(update_fields=["document"])
+            code = _head(f"https://res.cloudinary.com/{CLOUD}/{rt}"
+                         f"/upload/{new}")
+            self.stdout.write(f"order {o.id}: {name!r} -> {new} [{code}]")
+            if code == 200:
+                o.document = new
+                o.save(update_fields=["document"])
                 fixed += 1
-                self.stdout.write(f"[fix-print] id={order.id}: -> {new_pid}")
             else:
-                skipped += 1
-                self.stderr.write(f"[fix-print] id={order.id} "
-                                  f"unexpected response: {res}")
-        self.stdout.write(f"[fix-print] done. renamed={fixed} "
-                          f"skipped={skipped}")
+                # put it back so nothing is lost
+                try:
+                    uploader.rename(new, name, resource_type=rt,
+                                    invalidate=True)
+                except Exception:
+                    pass
+        self.stdout.write(f"DONE ok={ok} renamed={fixed} missing={missing}")
