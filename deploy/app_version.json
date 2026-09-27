@@ -1,6 +1,6 @@
 {
-  "version": 97,
+  "version": 100,
   "apk_url": "",
   "url": "",
-  "notes": "v98 — UMS ID card now stays forever (app restart pe bhi), feed reactions get the FULL WhatsApp-style emoji keyboard (450+ emojis)"
+  "notes": "v100 — WhatsApp-style emoji keyboard for reactions: 8 categories, 1,898 emojis, long-press skin tones, recently-used row"
 }
