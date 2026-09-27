@@ -5176,6 +5176,29 @@ def _ums_attendance_notify(uid, dashboard):
         print(f"[UMS-ATT-PUSH] {exc}")
 
 
+
+def _ums_id_card_v(uid, state=None):
+    """⭐ v98: the ID-card version — from the in-memory state or the
+    permanent disk copy (mtime). 0 = no card. Sent with EVERY dashboard
+    response so the app knows the card exists even after a restart or a
+    fresh login (the old code never sent it -> the card "disappeared")."""
+    try:
+        if state and state.get("id_card_v"):
+            return int(state["id_card_v"])
+        if state and state.get("id_card"):
+            return int(time.time())
+        import re as _re
+        from django.conf import settings as _st
+        d = _st.BASE_DIR / "id_cards"
+        safe = _re.sub(r"[^A-Za-z0-9._-]+", "_", (uid or ""))[:80]
+        f = d / f"{safe}.__card"
+        if f.exists():
+            return int(f.stat().st_mtime)
+    except Exception:
+        pass
+    return 0
+
+
 @student_required
 def ums_dashboard(request, user):
     """⭐ REAL-TIME: fresh scrape on every app-open/SYNC (refresh=1), else
@@ -5198,7 +5221,9 @@ def ums_dashboard(request, user):
     state["last_seen"] = time.time()
     if not state.get("scraper"):
         if state.get("dashboard"):
-            return ok(state["dashboard"])
+            d = dict(state["dashboard"] or {})
+            d.setdefault("id_card_v", _ums_id_card_v(uid, state))
+            return ok(d)
         return fail("UMS session not found — please login again.",
                     status=404)
     now = time.time()
@@ -5235,10 +5260,14 @@ def ums_dashboard(request, user):
                     print(f"[UMS-BG] {uid}: {exc}")
             state["scraping_at"] = now
             threading.Thread(target=_bg_scrape, daemon=True).start()
-        return ok(state["dashboard"])
+        d = dict(state["dashboard"] or {})
+        d.setdefault("id_card_v", _ums_id_card_v(uid, state))
+        return ok(d)
     if not live and state.get("dashboard") and (busy or not stale):
         # Fresh-enough cache (or a scrape already running) — instant reply.
-        return ok(state["dashboard"])
+        d = dict(state["dashboard"] or {})
+        d.setdefault("id_card_v", _ums_id_card_v(uid, state))
+        return ok(d)
     if (refresh or live or stale or not state.get("dashboard")) and not (
             busy and state.get("dashboard")):
         state["scraping_at"] = now
@@ -5289,7 +5318,9 @@ def ums_dashboard(request, user):
         # ⭐ attendance marked present/absent -> push to the student
         if state.get("last_scrape_ok"):
             _ums_attendance_notify(uid, dashboard)
-    return ok(state["dashboard"])
+    d = dict(state["dashboard"] or {})
+    d.setdefault("id_card_v", _ums_id_card_v(uid, state))
+    return ok(d)
 
 
 @csrf_exempt
@@ -5363,7 +5394,9 @@ def ums_verify_captcha(request):
             print(f"[UMS-VERIFY-BG] {uid}: {exc}")
 
     threading.Thread(target=_bg, daemon=True).start()
-    return ok({"uid": uid, **cached})
+    vd = dict(cached)
+    vd.setdefault("id_card_v", _ums_id_card_v(uid, state))
+    return ok({"uid": uid, **vd})
 
 
 def ums_course_pdf(request, index):

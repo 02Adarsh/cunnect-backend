@@ -1,6 +1,6 @@
 {
-  "version": 96,
+  "version": 97,
   "apk_url": "",
   "url": "",
-  "notes": "v97 — order OTP now shows on every card in My Orders from the moment it is accepted (food, print, hostel); UMS ID card upload is permanent; PDF viewer never leaves the app"
+  "notes": "v98 — UMS ID card now stays forever (app restart pe bhi), feed reactions get the FULL WhatsApp-style emoji keyboard (450+ emojis)"
 }
