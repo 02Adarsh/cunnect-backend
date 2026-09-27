@@ -1,6 +1,6 @@
 {
-  "version": 95,
+  "version": 96,
   "apk_url": "",
   "url": "",
-  "notes": "v96 — print PDF fix (Cloudinary search + full diagnostics), broadcast popup Material fix (yellow line gone), UMS captcha on top of data"
+  "notes": "v97 — order OTP now shows on every card in My Orders from the moment it is accepted (food, print, hostel); UMS ID card upload is permanent; PDF viewer never leaves the app"
 }

@@ -306,7 +306,7 @@ def serialize_order(order, include_items=True, include_otp=False,
         "delivery_otp": (
             order.delivery_otp
             if include_otp
-            and order.status == "out_for_delivery"
+            and order.status in ("accepted", "out_for_delivery")
             and not order.otp_verified
             else ""
         ),
@@ -3376,7 +3376,8 @@ def serialize_print_order(order, for_vendor=False):
         "otp_verified": bool(order.otp_verified),
         "delivery_otp": (
             order.delivery_otp
-            if (not for_vendor and order.status == "ready"
+            if (not for_vendor
+                and order.status in ("accepted", "printing", "ready")
                 and not order.otp_verified)
             else ""),
     }
@@ -5560,28 +5561,87 @@ ID_CARD_MAX_BYTES = 6 * 1024 * 1024
 @csrf_exempt
 def ums_id_card(request):
     """⭐ College ID card — GET: image serve, POST {image: dataURL}: save
-    (original id_card_upload_view/image_view ka API mirror, state-based)."""
+    (original id_card_upload_view/image_view ka API mirror, state-based).
+    ⭐ v96: the card is now ALSO written to disk (id_cards/<uid>.__card)
+    so it survives restarts and expired sessions — a permanent upload."""
     uid = request.GET.get("uid", "").strip()
     _, err = _ums_access(request, uid)
     if err is not None:
         return err
     state = _ums_auto_session(uid)
+
+    def _card_dir():
+        from django.conf import settings as _st
+        d = _st.BASE_DIR / "id_cards"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def _safe(n):
+        import re as _re
+        return _re.sub(r"[^A-Za-z0-9._-]+", "_", n)[:80] or "card"
+
+    def _load_disk():
+        try:
+            f = _card_dir() / f"{_safe(uid)}.__card"
+            meta = _card_dir() / f"{_safe(uid)}.__meta"
+            if not f.exists():
+                return None
+            raw = f.read_bytes()
+            ctype = "image/jpeg"
+            if meta.exists():
+                ctype = meta.read_text(encoding="utf8").strip() or ctype
+            return {"raw": raw, "ctype": ctype,
+                    "v": int(f.stat().st_mtime)}
+        except Exception:
+            return None
+
+    def _save_disk(raw, ctype):
+        try:
+            f = _card_dir() / f"{_safe(uid)}.__card"
+            f.write_bytes(raw)
+            (_card_dir() / f"{_safe(uid)}.__meta").write_text(
+                ctype, encoding="utf8")
+        except Exception as exc:
+            print(f"[API-IDCard] disk save failed: {exc}")
+
+    def _drop_disk():
+        try:
+            for suffix in (".__card", ".__meta"):
+                p = _card_dir() / f"{_safe(uid)}{suffix}"
+                if p.exists():
+                    p.unlink()
+        except Exception:
+            pass
+
     if not state:
+        # ⭐ v96: even without a live scraper session the SAVED card
+        # still serves — permanence first.
         if request.method == "GET":
+            disk = _load_disk()
+            if disk:
+                resp = HttpResponse(disk["raw"],
+                                     content_type=disk["ctype"])
+                resp["Cache-Control"] = "private, max-age=60"
+                return resp
             return HttpResponse(status=404)
         return JsonResponse(
             {"ok": False, "error": "UMS login required"}, status=401)
 
     if request.method == "GET":
         b64 = state.get("id_card")
-        if not b64:
-            return HttpResponse(status=404)
-        try:
-            raw = base64.b64decode(b64)
-        except Exception:
-            return HttpResponse(status=404)
-        resp = HttpResponse(
-            raw, content_type=state.get("id_card_type") or "image/jpeg")
+        raw = None
+        ctype = state.get("id_card_type") or "image/jpeg"
+        if b64:
+            try:
+                raw = base64.b64decode(b64)
+            except Exception:
+                raw = None
+        if raw is None:
+            disk = _load_disk()
+            if disk is None:
+                return HttpResponse(status=404)
+            raw, ctype = disk["raw"], disk["ctype"]
+        resp = HttpResponse(raw, content_type=ctype)
         resp["Cache-Control"] = "private, max-age=60"
         return resp
 
@@ -5610,6 +5670,8 @@ def ums_id_card(request):
         state["id_card"] = base64.b64encode(raw).decode("ascii")
         state["id_card_type"] = ctype
         state["id_card_v"] = int(time.time())
+    # ⭐ v96: permanent copy on disk
+    _save_disk(raw, ctype)
     print(f"[API-IDCard] upload ok: uid={uid} size={len(raw) // 1024}KB")
     return JsonResponse({"ok": True, "v": state["id_card_v"]})
 
@@ -5625,6 +5687,18 @@ def ums_id_card_remove(request):
     if state:
         for key in ("id_card", "id_card_type", "id_card_v"):
             state.pop(key, None)
+    # ⭐ v96: the permanent disk copy goes too
+    try:
+        import re as _re
+        from django.conf import settings as _st
+        d = _st.BASE_DIR / "id_cards"
+        safe = _re.sub(r"[^A-Za-z0-9._-]+", "_", uid)[:80] or "card"
+        for suffix in (".__card", ".__meta"):
+            p = d / f"{safe}{suffix}"
+            if p.exists():
+                p.unlink()
+    except Exception:
+        pass
     return JsonResponse({"ok": True})
 
 
