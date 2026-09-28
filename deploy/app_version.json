@@ -2,5 +2,5 @@
   "version": 100,
   "apk_url": "",
   "url": "",
-  "notes": "v100 — WhatsApp-style emoji keyboard for reactions: 8 categories, 1,898 emojis, long-press skin tones, recently-used row"
+  "notes": "v100 — WhatsApp emoji keyboard (8 categories, 1,898 emojis, skin tones, recents); Render fully removed; day-wise attendance cache fix"
 }

@@ -26,7 +26,7 @@ ALLOWED_HOSTS = [
     host.strip()
     for host in os.environ.get(
         "DJANGO_ALLOWED_HOSTS",
-        "127.0.0.1,localhost,cunnect-backend.onrender.com,"
+        "127.0.0.1,localhost,"
         "cunnect.online,www.cunnect.online",
     ).split(",")
     if host.strip()
@@ -36,7 +36,7 @@ CSRF_TRUSTED_ORIGINS = [
     origin.strip()
     for origin in os.environ.get(
         "DJANGO_CSRF_TRUSTED_ORIGINS",
-        "https://cunnect-backend.onrender.com,"
+        
         "https://cunnect.online,https://www.cunnect.online",
     ).split(",")
     if origin.strip()
@@ -244,8 +244,7 @@ SERVER_EMAIL = DEFAULT_FROM_EMAIL
 
 BREVO_API_KEY = os.environ.get("BREVO_API_KEY", "").strip()
 
-# ⭐ v63.1: public links (reset emails, logo) use the clean OWN domain —
-# the shared onrender.com host got flagged by Safe Browsing.
+# ⭐ v100: public links (reset emails, logo) — apna hi domain (VPS).
 CUNNECT_PUBLIC_URL = os.environ.get(
     "CUNNECT_PUBLIC_URL",
     "https://cunnect.online",

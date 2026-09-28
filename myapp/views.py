@@ -73,7 +73,7 @@ def send_cunnect_otp_email(
     public_url = getattr(
         settings,
         "CUNNECT_PUBLIC_URL",
-        "https://cunnect-backend.onrender.com",
+        "https://cunnect.online",
     ).rstrip("/")
 
     logo_url = (

@@ -913,7 +913,7 @@ def api_forgot_link(request):
     token = default_token_generator.make_token(user)
     uidb64 = urlsafe_base64_encode(force_bytes(user.pk))
     public_url = getattr(settings, "CUNNECT_PUBLIC_URL",
-                         "https://cunnect-backend.onrender.com").rstrip("/")
+                         "https://cunnect.online").rstrip("/")
     link = f"{public_url}/api/auth/reset/{uidb64}/{token}/"
     logo_url = f"{public_url}/static/images/cunnect_email_logo_black.png"
     name = user.first_name or user.username
