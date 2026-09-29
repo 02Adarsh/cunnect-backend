@@ -19,7 +19,7 @@ from bs4 import BeautifulSoup
 # ⭐ VERSION STAMP: stale-file deploy pakadne ke liye. Server start /
 # reload pe console me ye line DIKHNI chahiye - na dikhe to
 # scraper_backend.py replace hi nahi hui (purana copy chal raha hai).
-BACKEND_VERSION = "5.22-paidscale"
+BACKEND_VERSION = "5.23-paidscale"
 print(f"[Backend] scraper_backend v{BACKEND_VERSION} loaded")
 
 
@@ -35,7 +35,8 @@ _UIMS_STATIC_TOKEN = "etgkYfqBdH1fSfc255iYGw=="
 # tha (85s authenticate ka sabse bada contributor tha). Key = base_url
 # (campus) - page ka exist karna student-depend nahi hota, to EK student
 # cost pay karega, baaki sab skip. Page milte hi marker apne aap clear.
-_DAILY_NO_PAGE_TTL_SECONDS = 12 * 60 * 60
+# ⭐ v5.23: 12h -> 3h (mis-poison ho bhi jaye to zyada se zyada 3h)
+_DAILY_NO_PAGE_TTL_SECONDS = 3 * 60 * 60
 _DAILY_NO_PAGE = {}
 
 
@@ -1030,6 +1031,9 @@ class CUIMSScraperBackend:
 
         debug = []
         portal_ok = False  # kahin se bhi non-login page aaya tha (portal zinda)
+        # ⭐ v5.23: day-wise DETAIL endpoint ne JSON jawab diya (chahe "No
+        # Data Found" ho) = page EXIST karta hai - campus-cache mat lagao.
+        detail_answered = False
         # ⭐ EncryptCodes (attendance records ka per-course token) - DETAIL
         # pages ki chaabi. Pehla code token-variants ke liye, top-3 CTX
         # context-mining ke liye (summary grid ka drill-link pattern).
@@ -2030,6 +2034,7 @@ class CUIMSScraperBackend:
                             _nodata = False
                             try:
                                 _wrap = _pr.json()
+                                detail_answered = True
                                 _dd = (
                                     _wrap.get("d")
                                     if isinstance(_wrap, dict)
@@ -2268,7 +2273,12 @@ class CUIMSScraperBackend:
         # purana marker clear (campus pe baad me module ON hua to bhi chale).
         if result["found"]:
             _DAILY_NO_PAGE.pop(cache_key, None)
-        elif portal_ok:
+        elif portal_ok and not detail_answered and enc:
+            # ⭐ v5.23: pehle portal_ok pe bhi 12h lagta tha - reboot ke
+            # baad stale session se "No Data Found" aata tha aur poora
+            # campus 12h ke liye poison ho jata tha, jabki page HAI.
+            # Ab cache SIRF jab endpoint ne kabhi jawab hi na diya ho
+            # (genuine no-page campus) aur enc codes present the.
             _DAILY_NO_PAGE[cache_key] = time.time()
             debug.append(
                 "CAMPUS-CACHE set: is campus ka day-wise page nahi mila "

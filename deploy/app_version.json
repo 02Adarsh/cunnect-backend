@@ -1,6 +1,6 @@
 {
-  "version": 100,
+  "version": 101,
   "apk_url": "",
   "url": "",
-  "notes": "v100 — WhatsApp emoji keyboard (8 categories, 1,898 emojis, skin tones, recents); Render fully removed; day-wise attendance cache fix"
+  "notes": "v101 — New users must complete the profile form (step 3) before the dashboard opens; WhatsApp-style emoji keyboard; day-wise attendance fix; Render removed"
 }
