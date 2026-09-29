@@ -1242,13 +1242,36 @@ def api_complete_profile(request, user):
     if full_name:
         user.first_name = full_name
         user.save(update_fields=["first_name"])
-    profile.phone = str(body.get("phone", "")).strip()
-    profile.dob = str(body.get("dob", "")).strip() or None
-    profile.gender = str(body.get("gender", "")).strip()
-    profile.branch = str(body.get("branch", "")).strip()
-    profile.year = str(body.get("year", "")).strip()
-    profile.stay_type = str(body.get("stay_type", "")).strip()
-    profile.consent = bool(body.get("consent"))
+    # ⭐ v102: POORA step-3 mandatory — photo ke saath phone, DOB, gender,
+    # branch, year, stay type aur consent bhi. Kuch bhi missing to profile
+    # complete NAHI hota (need_step3 onaa rahega, dashboard nahi khulega).
+    phone = str(body.get("phone", "")).strip()
+    if not re.fullmatch(r"[6-9]\d{9}", phone or ""):
+        return fail("A valid 10-digit mobile number is required.")
+    dob = str(body.get("dob", "")).strip()
+    if not dob:
+        return fail("Date of birth is required.")
+    gender = str(body.get("gender", "")).strip()
+    if not gender:
+        return fail("Gender is required.")
+    branch = str(body.get("branch", "")).strip()
+    if not branch:
+        return fail("Course / branch is required.")
+    year = str(body.get("year", "")).strip()
+    if not year:
+        return fail("Year is required.")
+    stay_type = str(body.get("stay_type", "")).strip()
+    if not stay_type:
+        return fail("Hostel / Day Scholar is required.")
+    if not body.get("consent"):
+        return fail("Consent is required to complete registration.")
+    profile.phone = phone
+    profile.dob = dob or None
+    profile.gender = gender
+    profile.branch = branch
+    profile.year = year
+    profile.stay_type = stay_type
+    profile.consent = True
     # ⭐ profile photo (base64 data-uri ya raw base64) -> media file
     photo_b64 = str(body.get("photo", "") or "").strip()
     if photo_b64:

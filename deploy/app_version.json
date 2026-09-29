@@ -1,6 +1,6 @@
 {
-  "version": 101,
-  "apk_url": "",
-  "url": "",
-  "notes": "v101 — New users must complete the profile form (step 3) before the dashboard opens; WhatsApp-style emoji keyboard; day-wise attendance fix; Render removed"
+  "version": 102,
+  "apk_url": "https://cunnect.online/media/apk/app-release.apk",
+  "url": "https://cunnect.online/media/apk/app-release.apk",
+  "notes": "v102 — Update: downloads now come straight from cunnect.online (faster); profile form (step 3) required for new users; full WhatsApp emoji keyboard; day-wise attendance fix"
 }
