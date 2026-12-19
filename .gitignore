@@ -1,0 +1,6 @@
+*.sqlite3
+.env
+__pycache__/
+*.pyc
+staticfiles/
+deploy/fcm_key.b64
