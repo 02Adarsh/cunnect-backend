@@ -222,10 +222,84 @@ urlpatterns = [
 # purani profile photos sab ab live URL pe).
 urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
 if not settings.DEBUG:
+
+    def _media_serve(request, path):
+        """⭐ v109.1: media files with HTTP Range (resume) support.
+
+        Django ka built-in serve Range requests support NAHI karta —
+        har retry poori file 0 se bhejta tha. Phone ke flaky network
+        pe 72 MB APK kabhi complete nahi hota tha (HTTP_DATA_ERROR →
+        WAITING_TO_RETRY → 0 se restart). Ab:
+        - 206 Partial Content + Accept-Ranges → resume works
+        - ETag → unchanged files 304 (koi dobara transfer nahi)
+        - .apk ka sahi MIME → installer turant khulta hai
+        """
+        import mimetypes
+        import os as _os
+        import re as _re
+        from django.http import (StreamingHttpResponse, HttpResponse,
+                                 HttpResponseNotModified, Http404)
+
+        root = str(settings.MEDIA_ROOT)
+        full = _os.path.normpath(_os.path.join(root, str(path)))
+        if (not full.startswith(root + _os.sep)) or (not _os.path.isfile(full)):
+            raise Http404("No such file.")
+
+        size = _os.path.getsize(full)
+        etag = '"{:x}-{:x}"'.format(size, int(_os.path.getmtime(full)))
+        if etag in (request.META.get("HTTP_IF_NONE_MATCH") or ""):
+            return HttpResponseNotModified()
+
+        ctype, _ = mimetypes.guess_type(full)
+        if full.lower().endswith(".apk"):
+            ctype = "application/vnd.android.package-archive"
+        if not ctype:
+            ctype = "application/octet-stream"
+
+        def _chunks(f, remaining):
+            try:
+                while remaining > 0:
+                    data = f.read(min(64 * 1024, remaining))
+                    if not data:
+                        break
+                    remaining -= len(data)
+                    yield data
+            finally:
+                f.close()
+
+        rng = (request.META.get("HTTP_RANGE") or "").strip()
+        m = _re.match(r"^bytes=(\d*)-(\d*)$", rng)
+        if m and (m.group(1) or m.group(2)):
+            s, e = m.group(1), m.group(2)
+            if s:
+                start = int(s)
+                end = int(e) if e else size - 1
+            else:
+                start = max(0, size - int(e))
+                end = size - 1
+            if start >= size or end >= size or start > end:
+                resp = HttpResponse(status=416)
+                resp["Content-Range"] = "bytes */%d" % size
+                return resp
+            f = open(full, "rb")
+            f.seek(start)
+            length = end - start + 1
+            resp = StreamingHttpResponse(_chunks(f, length), status=206,
+                                         content_type=ctype)
+            resp["Content-Range"] = "bytes %d-%d/%d" % (start, end, size)
+            resp["Content-Length"] = str(length)
+        else:
+            f = open(full, "rb")
+            resp = StreamingHttpResponse(_chunks(f, size),
+                                         content_type=ctype)
+            resp["Content-Length"] = str(size)
+            resp["ETag"] = etag
+        resp["Accept-Ranges"] = "bytes"
+        return resp
+
     urlpatterns += [
         re_path(
             r"^media/(?P<path>.*)$",
-            static_serve,
-            {"document_root": settings.MEDIA_ROOT},
+            _media_serve,
         ),
     ]
