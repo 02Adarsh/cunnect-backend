@@ -114,6 +114,17 @@ urlpatterns = [
     path("admin/mart/orders/", views.admin_mart_orders),
     path("admin/mart/orders/<str:order_no>/<str:action>/",
          views.admin_mart_order_action),
+    # ⭐ v109.1: CUnnect Mart — partner portal (vendor) API
+    path("vendor/mart/dashboard/", views.vendor_mart_dashboard),
+    path("vendor/mart/products/", views.vendor_mart_products),
+    path("vendor/mart/products/<int:product_id>/",
+         views.vendor_mart_product_detail),
+    path("vendor/mart/products/<int:product_id>/photo/",
+         views.vendor_mart_product_photo),
+    path("vendor/mart/categories/", views.vendor_mart_categories),
+    path("vendor/mart/settings/", views.vendor_mart_settings),
+    path("vendor/mart/orders/<str:order_no>/<str:action>/",
+         views.vendor_mart_order_action),
 
     # ---- UMS (scraper_app bridge) ----
     path("auth/login1/", views.api_login_step1),    path("auth/login2/", views.api_login_step2),

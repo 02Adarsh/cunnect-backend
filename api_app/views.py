@@ -5965,9 +5965,11 @@ def admin_vendors(request, user):
         phone = str(body.get("phone", "")).strip()
         password = str(body.get("password", ""))
         vtype = str(body.get("vendor_type", "food")).strip().lower()[:30]
-        # Built-in types (⭐ v66 adds "ride", ⭐ v81 adds "auto")
+        # Built-in types (⭐ v66 adds "ride", ⭐ v81 adds "auto",
+        # ⭐ v109.1 adds "mart" — the CUnnect Mart partner)
         # OR a custom store section key.
-        if vtype not in ("food", "printout", "hostel", "ride", "auto"):
+        if vtype not in ("food", "printout", "hostel", "ride", "auto",
+                         "mart"):
             from myapp.models import StoreSection
             if not StoreSection.objects.filter(key=vtype).exists():
                 return fail(
@@ -10073,6 +10075,12 @@ def admin_mart_product_photo(request, user, product_id):
 @csrf_exempt
 @admin_required
 def admin_mart_order_action(request, user, order_no, action):
+    """⭐ Mart order pipeline — admin side (shares the core with the
+    mart partner portal)."""
+    return _mart_order_action_core(request, order_no, action)
+
+
+def _mart_order_action_core(request, order_no, action):
     """⭐ Full mart order pipeline (with OTP-gated delivery):
     verify_payment / accept / packing / out_for_delivery / deliver / cancel."""
     if request.method != "POST":
@@ -10293,3 +10301,272 @@ def admin_mart_orders(request, user):
         d["delivery_otp"] = o.delivery_otp
         rows.append(d)
     return ok({"orders": rows})
+
+
+# ===================================================================
+# ⭐ v109.1: CUnnect Mart — PARTNER PORTAL API (vendor side)
+# The mart partner (vendor_type="mart") manages the whole store from
+# their portal tab: products (add/edit/price/stock), open/close and
+# the full order pipeline — same as food/hostel partners.
+# ===================================================================
+
+def _require_mart_vendor(request):
+    """Vendor-token auth; only the mart partner may manage the store."""
+    _, profile = vendor_user(request)
+    if profile is None:
+        return None, fail("Vendor login required.", status=401)
+    if profile.vendor_type != "mart":
+        return None, fail(
+            "Only the CUnnect Mart partner can manage the store.",
+            status=403)
+    return profile, None
+
+
+def _mart_vendor_order_row(o):
+    d = _serialize_mart_order(o)
+    d["id"] = o.id
+    d["student"] = o.student.username
+    d["delivery_otp"] = o.delivery_otp
+    return d
+
+
+@csrf_exempt
+def vendor_mart_dashboard(request):
+    """⭐ GET: everything the mart partner tab needs in ONE call —
+    store config, today's stats, low-stock alert and recent orders."""
+    _, err = _require_mart_vendor(request)
+    if err is not None:
+        return err
+    from django.utils import timezone as _tz
+    from myapp.models import MartCategory, MartOrder, MartProduct
+    if request.method != "GET":
+        return fail("GET only.", status=405)
+    cfg = _mart_settings()
+    qs = MartOrder.objects.select_related("student").order_by("-id")
+    today = _tz.localtime().date()
+    today_qs = qs.filter(created_at__date=today)
+    live = today_qs.exclude(status="cancelled")
+    return ok({
+        "config": {
+            "is_open": cfg.is_open,
+            "closed_note": cfg.closed_note or "",
+            "promise": cfg.promise_text,
+            "delivery_fee": float(cfg.delivery_fee),
+            "free_above": float(cfg.free_above),
+            "min_order": float(cfg.min_order),
+            "upi_ready": bool(cfg.upi_id.strip()),
+        },
+        "stats": {
+            "pending": qs.filter(status="pending").count(),
+            "active": qs.filter(
+                status__in=["accepted", "packing", "out_for_delivery"]).count(),
+            "today_orders": today_qs.count(),
+            "today_revenue": float(
+                sum(o.total for o in live)),
+            "low_stock": MartProduct.objects.filter(
+                is_active=True, stock__gt=0, stock__lte=5).count(),
+            "products": MartProduct.objects.filter(is_active=True).count(),
+            "categories": MartCategory.objects.filter(
+                is_active=True).count(),
+        },
+        "orders": [_mart_vendor_order_row(o) for o in qs[:50]],
+    })
+
+
+@csrf_exempt
+def vendor_mart_products(request):
+    """⭐ GET list (incl. inactive) + categories; POST create a product."""
+    _, err = _require_mart_vendor(request)
+    if err is not None:
+        return err
+    from myapp.models import MartCategory, MartProduct
+    if request.method == "POST":
+        body = json_body(request)
+        name = str(body.get("name", "")).strip()
+        if not name:
+            return fail("Product name is required.")
+        cat = MartCategory.objects.filter(
+            id=int(body.get("category_id", 0) or 0)).first()
+        if cat is None:
+            return fail("Category not found.")
+        try:
+            price = float(body.get("price", 0) or 0)
+            mrp = float(body.get("mrp", 0) or 0)
+        except (TypeError, ValueError):
+            return fail("Price must be a number.")
+        if price <= 0:
+            return fail("Selling price must be greater than zero.")
+        try:
+            stock = int(body.get("stock", -1))
+        except (TypeError, ValueError):
+            stock = -1
+        p = MartProduct.objects.create(
+            name=name[:120],
+            brand=str(body.get("brand", "")).strip()[:60],
+            category=cat,
+            unit=str(body.get("unit", "")).strip()[:40],
+            price=price, mrp=max(mrp, price),
+            emoji=str(body.get("emoji", "")).strip()[:8] or "🛍",
+            stock=stock,
+            is_active=bool(body.get("is_active", True)),
+            is_featured=bool(body.get("is_featured", False)),
+            order=int(body.get("order", 100) or 100))
+        return ok({"id": p.id})
+    qs = MartProduct.objects.select_related("category").order_by("order", "id")
+    return ok({
+        "products": [_serialize_mart_product_admin(p) for p in qs],
+        "categories": [
+            {"id": c.id, "name": c.name, "emoji": c.emoji or "🛒"}
+            for c in MartCategory.objects.filter(is_active=True)
+        ],
+    })
+
+
+@csrf_exempt
+def vendor_mart_product_detail(request, product_id):
+    """⭐ POST partial edit (name/brand/unit/category/price/mrp/stock/
+    emoji/active/featured); DELETE removes the product (orders keep
+    their item snapshots, so history stays intact)."""
+    _, err = _require_mart_vendor(request)
+    if err is not None:
+        return err
+    from myapp.models import MartCategory, MartProduct
+    p = MartProduct.objects.filter(id=product_id).first()
+    if p is None:
+        return fail("Product not found.", status=404)
+    if request.method == "DELETE":
+        p.delete()
+        return ok({"deleted": True})
+    if request.method != "POST":
+        return fail("POST or DELETE only.", status=405)
+    body = json_body(request)
+    if "name" in body:
+        p.name = str(body.get("name", "")).strip()[:120] or p.name
+    if "brand" in body:
+        p.brand = str(body.get("brand", "")).strip()[:60]
+    if "unit" in body:
+        p.unit = str(body.get("unit", "")).strip()[:40]
+    if "emoji" in body:
+        p.emoji = str(body.get("emoji", "")).strip()[:8] or "🛍"
+    if "category_id" in body:
+        cat = MartCategory.objects.filter(
+            id=int(body.get("category_id", 0) or 0)).first()
+        if cat is None:
+            return fail("Category not found.")
+        p.category = cat
+    if "price" in body:
+        try:
+            price = float(body.get("price", 0) or 0)
+        except (TypeError, ValueError):
+            price = 0
+        if price <= 0:
+            return fail("Selling price must be greater than zero.")
+        p.price = price
+        if float(p.mrp or 0) < price:
+            p.mrp = price
+    if "mrp" in body:
+        try:
+            mrp = float(body.get("mrp", 0) or 0)
+        except (TypeError, ValueError):
+            mrp = 0
+        p.mrp = max(mrp, float(p.price or 0))
+    if "stock" in body:
+        try:
+            p.stock = int(body.get("stock", -1))
+        except (TypeError, ValueError):
+            p.stock = -1
+    if "is_active" in body:
+        p.is_active = bool(body.get("is_active"))
+    if "is_featured" in body:
+        p.is_featured = bool(body.get("is_featured"))
+    p.save()
+    return ok({"id": p.id})
+
+
+@csrf_exempt
+def vendor_mart_settings(request):
+    """⭐ GET/POST the mart storefront settings the partner controls —
+    open/closed, the promise line and the closed note. Fees/UPI stay
+    admin-only."""
+    _, err = _require_mart_vendor(request)
+    if err is not None:
+        return err
+    cfg = _mart_settings()
+    if request.method == "POST":
+        body = json_body(request)
+        if "is_open" in body:
+            cfg.is_open = bool(body.get("is_open"))
+        if "promise_text" in body:
+            cfg.promise_text = str(
+                body.get("promise_text", "")).strip()[:60] \
+                or cfg.promise_text
+        if "closed_note" in body:
+            cfg.closed_note = str(
+                body.get("closed_note", "")).strip()[:200]
+        cfg.save()
+    return ok({
+        "is_open": cfg.is_open,
+        "promise_text": cfg.promise_text,
+        "closed_note": cfg.closed_note,
+    })
+
+
+@csrf_exempt
+def vendor_mart_order_action(request, order_no, action):
+    """⭐ Mart partner runs the same order pipeline as the admin
+    (verify_payment / accept / packing / out_for_delivery / deliver
+    with OTP / cancel)."""
+    _, err = _require_mart_vendor(request)
+    if err is not None:
+        return err
+    return _mart_order_action_core(request, order_no, action)
+
+
+@csrf_exempt
+def vendor_mart_product_photo(request, product_id):
+    """⭐ v109.1: mart partner uploads/changes a product photo
+    (multipart 'image', max 5 MB — same rules as the admin endpoint)."""
+    _, err = _require_mart_vendor(request)
+    if err is not None:
+        return err
+    from myapp.models import MartProduct
+    p = MartProduct.objects.filter(id=product_id).first()
+    if p is None:
+        return fail("Product not found.", status=404)
+    if request.method != "POST":
+        return fail("POST only.", status=405)
+    f = request.FILES.get("image")
+    if f is None:
+        return fail("Attach an image field.")
+    err2 = check_upload(f, kind="image", max_mb=5)
+    if err2:
+        return fail(err2)
+    ext = (f.name.split(".")[-1] or "png").lower()
+    p.image.save(f"mart_{p.id}_{int(time.time())}.{ext}", f, save=True)
+    return ok({"image": p.image.url})
+
+
+@csrf_exempt
+def vendor_mart_categories(request):
+    """⭐ v109.1: mart partner creates a category (name + emoji).
+    GET lists them (same shape as the admin endpoint)."""
+    _, err = _require_mart_vendor(request)
+    if err is not None:
+        return err
+    from myapp.models import MartCategory
+    if request.method == "POST":
+        body = json_body(request)
+        name = str(body.get("name", "")).strip()
+        if not name:
+            return fail("Category name is required.")
+        c = MartCategory.objects.create(
+            name=name[:60],
+            emoji=str(body.get("emoji", "")).strip()[:8] or "🛒",
+            order=int(body.get("order", 100) or 100),
+            is_active=bool(body.get("is_active", True)))
+        return ok({"id": c.id})
+    return ok({"categories": [
+        {"id": c.id, "name": c.name, "emoji": c.emoji or "🛒",
+         "is_active": c.is_active, "order": c.order,
+         "product_count": c.products.count()}
+        for c in MartCategory.objects.all()]})
