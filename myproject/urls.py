@@ -15,9 +15,10 @@ Including another URLconf
     2. Add a URL to urlpatterns:  path('blog/', include('blog.urls'))
 """
 from django.contrib import admin
-from django.urls import path,include
+from django.urls import path, include, re_path
 from django.conf import settings
 from django.conf.urls.static import static
+from django.views.static import serve as static_serve
 from django.contrib.auth import views as auth_views
 from django.http import HttpResponse
 from network import views as network_views
@@ -213,5 +214,18 @@ urlpatterns = [
 
 ]
 
-# ⭐ Production (DEBUG=False) pe bhi media serve ho — hostel cards, photos etc.
+# ⭐ v109.1 FIX: production (DEBUG=False) me bhi media serve ho.
+# django.conf.urls.static.static() DEBUG=False par khali list return
+# karta hai — isliye VPS ke baad Render pe /media/apk/*.apk 404 de
+# raha tha (update download fail). Explicit serve pattern hamesha
+# chalta hai; document_root MEDIA_ROOT hi hai (repo media: APK +
+# purani profile photos sab ab live URL pe).
 urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
+if not settings.DEBUG:
+    urlpatterns += [
+        re_path(
+            r"^media/(?P<path>.*)$",
+            static_serve,
+            {"document_root": settings.MEDIA_ROOT},
+        ),
+    ]
