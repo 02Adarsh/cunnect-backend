@@ -1,4 +1,4 @@
 {
   "version": 108,
-  "notes": "v109 — All-new CUnnect Mart: groceries, snacks & drinks delivered to your hostel in minutes; fresh 3-per-row store with product photos, one-tap ADD and live stock; UPI payment with amount-locked QR; live order tracking with delivery OTP; mart partner portal for products, prices and stock; smoother store and partner app"
+  "notes": "v111 -- UMS data now survives server restarts: your dashboard rebuilds itself in the background, stays on screen with a 'Server restarted' banner and SYNC fills fresh data in seconds; faster UMS login; smoother in-app updates"
 }

@@ -4459,6 +4459,72 @@ def _ums_auto_session(uid):
         return old_state
 
 
+def _ums_wakeup(uid):
+    """⭐ v110.1 RESTART RESILIENCE: Render free restart/OOM ke baad
+    _UMS_STATE memory khali ho jaati hai. Saved password/cookies ho to
+    EK background thread me reauth + full dashboard scrape rebuild hota
+    hai ("rebuilding" flag duplicate threads rokta hai). Request thread
+    me kabhi bhi reauth NAHI hota (wo 30-60s leta hai aur request hi
+    kill ho jati thi — yahi "data baar baar hatt ja raha" tha)."""
+    if not uid:
+        return False
+    with _UMS_LOCK:
+        state = _UMS_STATE.get(uid) or {}
+        if state.get("scraper"):
+            return False
+        if state.get("rebuilding"):
+            return True
+    saved = _ums_saved_load().get(uid) or {}
+    if not (saved.get("password") or saved.get("cookies")):
+        return False
+    with _UMS_LOCK:
+        state = _UMS_STATE.get(uid) or {}
+        if state.get("rebuilding"):
+            return True
+        state["rebuilding"] = True
+        state.setdefault("uid", uid)
+        _UMS_STATE[uid] = state
+
+    def _bg():
+        try:
+            st = _ums_auto_session(uid)  # reauth yahan safe hai (thread)
+            if st and st.get("scraper"):
+                st["scraping_at"] = time.time()
+                dash = _scrape_ums_dashboard(
+                    st["scraper"], st.get("cookies") or {}, state=st)
+                if st.get("last_scrape_ok") and isinstance(dash, dict):
+                    with _UMS_LOCK:
+                        st["dashboard"] = dash
+                        st["dashboard_at"] = time.time()
+                    _ums_attendance_notify(uid, dash)
+        except Exception as exc:
+            print(f"[UMS-WAKEUP] {uid}: {exc}")
+        finally:
+            with _UMS_LOCK:
+                st = _UMS_STATE.get(uid) or {}
+                st.pop("rebuilding", None)
+
+    threading.Thread(target=_bg, daemon=True).start()
+    return True
+
+
+def _ums_state_for_request(uid):
+    """⭐ v110.1: request-path session lookup — MEMORY ONLY (instant).
+    Scraper memory me hai -> wahi state. Nahi hai + saved login hai ->
+    _ums_wakeup() background rebuild chala deta hai aur "waking" string
+    return hoti hai (caller turant 503 deta hai, app cache rakhti hai).
+    Na scraper na saved login -> None (caller 404 "login again" deta hai).
+    NOTE: _ums_auto_session() ko request thread me call karna BANNED hai
+    (blocking portal reauth)."""
+    with _UMS_LOCK:
+        state = _UMS_STATE.get(uid)
+    if state and state.get("scraper"):
+        return state
+    if _ums_wakeup(uid):
+        return "waking"
+    return None
+
+
 def _ums_error(result):
     message = result.get("error") or "Could not connect to the UMS portal."
     return fail(message)
@@ -5253,7 +5319,14 @@ def ums_dashboard(request, user):
             return fail("This UMS account is not linked to your app login.",
                         status=403)
     refresh = request.GET.get("refresh", "") in ("1", "true", "yes")
-    state = _ums_auto_session(uid)
+    # ⭐ v110.1 RESTART-SAFE: memory-only lookup — Render restart/OOM ke
+    # baad reauth+scrape BACKGROUND me rebuild hota hai (v110 se pehle
+    # reauth request ke ANDAR chalta tha: 60s+ → request kill → app ka
+    # data blank). Turant 503 — app apna last dashboard rakhti hai.
+    state = _ums_state_for_request(uid)
+    if state == "waking":
+        return fail("UMS is waking up — tap SYNC after a minute.",
+                    status=503)
     if state is None:
         return fail(
             "UMS session not found — please log in to UMS in the app.", status=404)
@@ -5271,12 +5344,12 @@ def ums_dashboard(request, user):
     stale = now - float(state.get("dashboard_at") or 0) > 240
     busy = now - float(state.get("scraping_at") or 0) < 25
     # ⭐ v110: FIRST LOGIN — background scrape chal rahi hai aur cache
-    # abhi bana hi nahi. Wait karne pe Render free tier pe app timeout
-    # ho jata tha (login phansa rehta tha). Fast "scraping" reply do —
-    # app screen khol dega, poll karte karte data aa jayega.
+    # abhi bana hi nahi. 503 reply — app (purani bhi) apna last data
+    # screen pe RAKHTI hai; scraping ke baad SYNC turant full data deta hai.
     if (not state.get("dashboard")) and (
             now - float(state.get("scraping_at") or 0) < 240):
-        return ok({"uid": uid, "scraping": True})
+        return fail("Collecting your UMS data — tap SYNC in a minute.",
+                    status=503)
     # ⭐ v62: ZERO-WAIT OPEN — whenever a cached dashboard exists, return
     # it IMMEDIATELY and run the fresh scrape in the background (Celery if
     # available, else a daemon thread). The app listens via /api/ums/ping/
@@ -5344,9 +5417,25 @@ def ums_dashboard(request, user):
             d.setdefault("id_card_v", _ums_id_card_v(uid, state))
             d["scraping"] = True
             return ok(d)
+
+        # ⭐ v110.1: NO cache yet — scrape BACKGROUND me, 503 reply
+        # (purani app ka data wipe NAHI hota — banner + SYNC retry).
+        def _bg_first():
+            try:
+                dash = _scrape_ums_dashboard(
+                    state["scraper"], state.get("cookies") or {}, state=state)
+                if state.get("last_scrape_ok") and isinstance(dash, dict):
+                    with _UMS_LOCK:
+                        state["dashboard"] = dash
+                        state["dashboard_at"] = time.time()
+                    _ums_attendance_notify(uid, dash)
+            except Exception as exc:
+                print(f"[UMS-FIRST-BG] {uid}: {exc}")
+
         state["scraping_at"] = now
-        dashboard = _scrape_ums_dashboard(
-            state["scraper"], state.get("cookies") or {}, state=state)
+        threading.Thread(target=_bg_first, daemon=True).start()
+        return fail("Collecting your UMS data — tap SYNC in a minute.",
+                    status=503)
         if state.get("last_scrape_ok"):
             state["fail_streak"] = 0
         else:
@@ -5483,11 +5572,10 @@ def ums_course_pdf(request, index):
     _, err = _ums_access(request, uid)
     if err is not None:
         return err
-    state = _ums_auto_session(uid)
-    if not state or not state.get("scraper"):
-        return HttpResponseNotFound(
-            "UMS session not found — please log in to UMS again in the app."
-        )
+    state = _ums_state_for_request(uid)
+    if state == "waking":
+        return fail("UMS is waking up — tap SYNC after a minute.",
+                    status=503)
     scraper = state["scraper"]
     request.session["scraper_state"] = {
         "base_url": getattr(scraper, "base_url", None),
@@ -5516,9 +5604,10 @@ def ums_semester(request, user):
     _, err = _ums_access(request, uid)
     if err is not None:
         return err
-    state = _ums_auto_session(uid)
-    if not state or not state.get("scraper"):
-        return fail("UMS session not found — please login again.", status=404)
+    state = _ums_state_for_request(uid)
+    if state == "waking":
+        return fail("UMS is waking up — tap SYNC after a minute.",
+                    status=503)
     requested = str(request.GET.get("session_id") or "").strip()
     dashboard = dict(state.get("dashboard") or {})
     current = str(state.get("active_session") or "")
@@ -5622,11 +5711,10 @@ def ums_fee_receipt(request, receipt_id):
     _, err = _ums_access(request, uid)
     if err is not None:
         return err
-    state = _ums_auto_session(uid)
-    if not state or not state.get("scraper"):
-        return HttpResponseNotFound(
-            "UMS session not found — please log in to UMS again in the app."
-        )
+    state = _ums_state_for_request(uid)
+    if state == "waking":
+        return fail("UMS is waking up — tap SYNC after a minute.",
+                    status=503)
     scraper = state["scraper"]
     request.session["scraper_state"] = {
         "base_url": getattr(scraper, "base_url", None),
@@ -5646,9 +5734,10 @@ def ums_profile_photo(request):
     _, err = _ums_access(request, uid)
     if err is not None:
         return err
-    state = _ums_auto_session(uid)
-    if not state or not state.get("scraper"):
-        return HttpResponseNotFound("UMS session not found.")
+    state = _ums_state_for_request(uid)
+    if state == "waking":
+        return fail("UMS is waking up — tap SYNC after a minute.",
+                    status=503)
     scraper = state["scraper"]
     request.session["scraper_state"] = {
         "base_url": getattr(scraper, "base_url", None),
@@ -5675,7 +5764,10 @@ def ums_id_card(request):
     _, err = _ums_access(request, uid)
     if err is not None:
         return err
-    state = _ums_auto_session(uid)
+    state = _ums_state_for_request(uid)
+    if state == "waking":
+        return fail("UMS is waking up — tap SYNC after a minute.",
+                    status=503)
 
     def _card_dir():
         from django.conf import settings as _st
@@ -5790,8 +5882,11 @@ def ums_id_card_remove(request):
     _, err = _ums_access(request, uid)
     if err is not None:
         return err
-    state = _ums_auto_session(uid)
-    if state:
+    state = _ums_state_for_request(uid)
+    if state == "waking":
+        return fail("UMS is waking up — tap SYNC after a minute.",
+                    status=503)
+    if state and state != "waking":
         for key in ("id_card", "id_card_type", "id_card_v"):
             state.pop(key, None)
     # ⭐ v96: the permanent disk copy goes too
@@ -5816,7 +5911,12 @@ def ums_ping(request):
     if err is not None:
         return err
     uid = request.GET.get("uid", "").strip()
-    state = _ums_auto_session(uid)
+    state = _ums_state_for_request(uid)
+    if state == "waking":
+        # ⭐ v110.1: rebuild chal rahi hai — instant 503, app cache rakhti
+        # hai (purana ping 60s+ block hota tha in-request reauth pe).
+        return JsonResponse({"ok": False, "alive": False, "waking": True},
+                            status=503)
     if not state or not state.get("dashboard"):
         return JsonResponse({"ok": False, "alive": False}, status=401)
     # ⭐ v62: ping = the student is actively on the UMS screen
