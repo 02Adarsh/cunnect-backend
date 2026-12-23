@@ -5318,6 +5318,32 @@ def ums_dashboard(request, user):
         return ok(d)
     if (refresh or live or stale or not state.get("dashboard")) and not (
             busy and state.get("dashboard")):
+        # ⭐ v110.1: SYNC (live=1) bhi 60s+ wait nahi karega — Render
+        # free tier pe har blocking scrape request kill hoti thi
+        # ("took too long to shut down"). Scrape BACKGROUND me, reply
+        # INSTANT: cached data + {scraping: true}. App polling se hi
+        # fresh numbers uthata hai (v95 design — wait-free sync).
+        if state.get("dashboard"):
+
+            def _bg_sync():
+                try:
+                    dash = _scrape_ums_dashboard(
+                        state["scraper"], state.get("cookies") or {},
+                        state=state)
+                    if state.get("last_scrape_ok") and isinstance(dash, dict):
+                        with _UMS_LOCK:
+                            state["dashboard"] = dash
+                            state["dashboard_at"] = time.time()
+                        _ums_attendance_notify(uid, dash)
+                except Exception as exc:
+                    print(f"[UMS-SYNC-BG] {uid}: {exc}")
+
+            state["scraping_at"] = now
+            threading.Thread(target=_bg_sync, daemon=True).start()
+            d = dict(state["dashboard"] or {})
+            d.setdefault("id_card_v", _ums_id_card_v(uid, state))
+            d["scraping"] = True
+            return ok(d)
         state["scraping_at"] = now
         dashboard = _scrape_ums_dashboard(
             state["scraper"], state.get("cookies") or {}, state=state)
