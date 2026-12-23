@@ -4524,12 +4524,30 @@ def ums_stage2(request):
     _ums_saved_update(uid, password=password, cookies=cookies,
                       owner=_ums_owner(request))
     _ums_ensure_keepalive()
-    dashboard = _scrape_ums_dashboard(scraper, cookies, state=state)
+    # ⭐ v110: Render free tier pe full dashboard scrape 60s+ leta tha →
+    # app ka timeout → login screen atka rehta tha. Ab login hone ke
+    # BAAD turant reply, scrape background me (verify-captcha wala hi
+    # v95 pattern) — password pehle save ho chuka hai, isliye safe hai.
     with _UMS_LOCK:
         state["cookies"] = cookies
-        state["dashboard"] = dashboard
-        state["dashboard_at"] = time.time()
-    return ok({"uid": uid, **dashboard})
+        state["scraping_at"] = time.time()
+
+    def _bg():
+        try:
+            dash = _scrape_ums_dashboard(scraper, cookies, state=state)
+            if isinstance(dash, dict):
+                with _UMS_LOCK:
+                    state["dashboard"] = dash
+                    state["dashboard_at"] = time.time()
+                _ums_attendance_notify(uid, dash)
+        except Exception as exc:
+            print(f"[UMS-STAGE2-BG] {uid}: {exc}")
+
+    threading.Thread(target=_bg, daemon=True).start()
+    cached = state.get("dashboard") or {}
+    vd = dict(cached)
+    vd.setdefault("id_card_v", _ums_id_card_v(uid, state))
+    return ok({"uid": uid, "scraping": not bool(cached), **vd})
 
 
 def _scrape_ums_dashboard(scraper, cookies, state=None):
@@ -5252,6 +5270,13 @@ def ums_dashboard(request, user):
     now = time.time()
     stale = now - float(state.get("dashboard_at") or 0) > 240
     busy = now - float(state.get("scraping_at") or 0) < 25
+    # ⭐ v110: FIRST LOGIN — background scrape chal rahi hai aur cache
+    # abhi bana hi nahi. Wait karne pe Render free tier pe app timeout
+    # ho jata tha (login phansa rehta tha). Fast "scraping" reply do —
+    # app screen khol dega, poll karte karte data aa jayega.
+    if (not state.get("dashboard")) and (
+            now - float(state.get("scraping_at") or 0) < 240):
+        return ok({"uid": uid, "scraping": True})
     # ⭐ v62: ZERO-WAIT OPEN — whenever a cached dashboard exists, return
     # it IMMEDIATELY and run the fresh scrape in the background (Celery if
     # available, else a daemon thread). The app listens via /api/ums/ping/
